@@ -1,3 +1,4 @@
+use crate::Compatibility;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::HashSet;
@@ -1067,9 +1068,10 @@ fn retry_shelf_assignment(
     operation_id: &str,
     stored_target: &crate::appdb::ShelfTarget,
     book_id: i64,
+    mode: Compatibility,
 ) -> Result<bool> {
     let live_target = crate::appdb::revalidate_shelf_target(appdb, stored_target)?;
-    if live_target.kobo_sync {
+    if mode == Compatibility::Legacy && live_target.kobo_sync {
         state.ensure_book_reservation(operation_id, live_target.user_id, book_id)?;
         let capacity = crate::safety::capacity_keys(
             appdb,
@@ -1083,7 +1085,7 @@ fn retry_shelf_assignment(
             );
         }
     }
-    crate::appdb::add_book_to_resolved_shelf(appdb, &live_target, book_id)
+    crate::appdb::add_book_to_resolved_shelf(appdb, &live_target, book_id, mode)
 }
 
 fn block_with_evidence(
@@ -1101,6 +1103,7 @@ pub(crate) fn recover_pending_adds(
     state: &mut StateDb,
     calibre: &Connection,
     mut appdb: Option<&mut Connection>,
+    mode: Compatibility,
 ) -> Result<()> {
     for mut operation in state.active_operations()? {
         if operation.phase == Phase::RecoveryBlocked {
@@ -1158,7 +1161,7 @@ pub(crate) fn recover_pending_adds(
                 let appdb = appdb
                     .as_deref_mut()
                     .context("app.db is required to retry shelf assignment")?;
-                retry_shelf_assignment(state, appdb, &operation.id, &target, book_id)?;
+                retry_shelf_assignment(state, appdb, &operation.id, &target, book_id, mode)?;
                 state.mark_complete(&operation.id, Phase::ShelfPending)?;
             } else {
                 state.mark_complete(&operation.id, Phase::MetadataCommitted)?;
@@ -1321,6 +1324,7 @@ fn operation_by_id(state: &StateDb, operation_id: &str) -> Result<StoredOperatio
         .with_context(|| format!("Recovery operation {operation_id} disappeared"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn durable_add(
     calibre: &mut Connection,
     mut appdb: Option<&mut Connection>,
@@ -1329,6 +1333,7 @@ pub(crate) fn durable_add(
     source: &Path,
     metadata: &crate::models::BookMetadata,
     target: Option<&crate::appdb::ShelfTarget>,
+    mode: Compatibility,
 ) -> Result<crate::models::UpsertResult> {
     let library = metadata_path
         .parent()
@@ -1339,7 +1344,7 @@ pub(crate) fn durable_add(
         .canonicalize()
         .context("Failed to canonicalize metadata.db")?;
     let mut state = StateDb::open(state_base)?;
-    recover_pending_adds(&mut state, calibre, appdb.as_deref_mut())?;
+    recover_pending_adds(&mut state, calibre, appdb.as_deref_mut(), mode)?;
 
     let source_path = source
         .canonicalize()
@@ -1369,6 +1374,21 @@ pub(crate) fn durable_add(
     let result =
         crate::calibre::add_book_to_transaction(&transaction, metadata, &library, source, false)?;
     let book_id = result.book_id();
+    if mode == Compatibility::NextGen
+        && let Some(target) = target
+    {
+        let appdb = appdb
+            .as_deref()
+            .context("Shelf assignment requires app.db")?;
+        let live_target = crate::appdb::revalidate_shelf_target(appdb, target)?;
+        crate::appdb::validate_shelf_membership(
+            appdb,
+            &live_target,
+            result.is_update().then_some(book_id),
+            mode,
+        )?;
+    }
+
     let book_path = PathBuf::from(result.book_path());
     let destination_directory = crate::safety::validate_relative_destination(&library, &book_path)?;
     let filename = crate::epub::destination_filename(metadata, source)?;
@@ -1426,7 +1446,9 @@ pub(crate) fn durable_add(
         )?;
     }
 
-    let reservation = if let Some(target) = target.filter(|value| value.kobo_sync) {
+    let legacy_kobo_target =
+        target.filter(|value| mode == Compatibility::Legacy && value.kobo_sync);
+    let reservation = if let Some(target) = legacy_kobo_target {
         let key = if existing.is_some() {
             crate::appdb::planned_existing_book_key(
                 appdb.as_deref().context("Kobo shelf requires app.db")?,
@@ -1464,7 +1486,7 @@ pub(crate) fn durable_add(
         old_facts.as_deref(),
         &expected_facts,
     )?;
-    if target.is_some_and(|value| value.kobo_sync) && existing.is_none() {
+    if legacy_kobo_target.is_some() && existing.is_none() {
         state.assign_book_id_and_reservation(
             &operation_id,
             &format!("new:{operation_id}"),
@@ -1472,7 +1494,7 @@ pub(crate) fn durable_add(
         )?;
     }
 
-    if let Some(target) = target.filter(|value| value.kobo_sync) {
+    if let Some(target) = legacy_kobo_target {
         let capacity = crate::safety::capacity_keys(
             appdb.as_deref().context("Kobo shelf requires app.db")?,
             target.user_id,
@@ -1480,7 +1502,7 @@ pub(crate) fn durable_add(
         )?;
         if capacity.len() > 100 {
             drop(transaction);
-            recover_pending_adds(&mut state, calibre, appdb.as_deref_mut())?;
+            recover_pending_adds(&mut state, calibre, appdb.as_deref_mut(), mode)?;
             anyhow::bail!(
                 "Kobo sync backlog would contain {} distinct books; maximum safe size is 100",
                 capacity.len()
@@ -1516,7 +1538,8 @@ pub(crate) fn durable_add(
     })();
     if let Err(error) = publish_result {
         drop(transaction);
-        if let Err(recovery_error) = recover_pending_adds(&mut state, calibre, appdb.as_deref_mut())
+        if let Err(recovery_error) =
+            recover_pending_adds(&mut state, calibre, appdb.as_deref_mut(), mode)
         {
             return Err(error.context(format!(
                 "automatic rollback also failed: {recovery_error:#}"
@@ -1537,7 +1560,7 @@ pub(crate) fn durable_add(
         state.transition_phase(&operation_id, Phase::MetadataCommitted, Phase::ShelfPending)?;
         let appdb = appdb.context("Shelf assignment requires app.db")?;
         let shelf_result =
-            retry_shelf_assignment(&mut state, appdb, &operation_id, target, book_id);
+            retry_shelf_assignment(&mut state, appdb, &operation_id, target, book_id, mode);
         if let Err(error) = shelf_result {
             anyhow::bail!(
                 "Book metadata/files committed, but shelf assignment is pending: {error:#}. The next mutating add will retry it"
@@ -1911,8 +1934,15 @@ mod tests {
             kobo_sync: false,
         };
 
-        let error =
-            retry_shelf_assignment(&mut state, &mut appdb, "op-1", &stored, 500).unwrap_err();
+        let error = retry_shelf_assignment(
+            &mut state,
+            &mut appdb,
+            "op-1",
+            &stored,
+            500,
+            Compatibility::Legacy,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("101 (>100)"));
         assert_eq!(
             appdb
@@ -1951,14 +1981,34 @@ mod tests {
         appdb
             .execute("UPDATE user SET name = 'renamed' WHERE id = 7", [])
             .unwrap();
-        assert!(retry_shelf_assignment(&mut state, &mut appdb, "op-1", &stored, 500).is_err());
+        assert!(
+            retry_shelf_assignment(
+                &mut state,
+                &mut appdb,
+                "op-1",
+                &stored,
+                500,
+                Compatibility::Legacy,
+            )
+            .is_err()
+        );
         appdb
             .execute("UPDATE user SET name = 'reader' WHERE id = 7", [])
             .unwrap();
         appdb
             .execute("UPDATE shelf SET name = 'renamed' WHERE id = 8", [])
             .unwrap();
-        assert!(retry_shelf_assignment(&mut state, &mut appdb, "op-1", &stored, 500).is_err());
+        assert!(
+            retry_shelf_assignment(
+                &mut state,
+                &mut appdb,
+                "op-1",
+                &stored,
+                500,
+                Compatibility::Legacy,
+            )
+            .is_err()
+        );
         assert_eq!(
             appdb
                 .query_row(
@@ -1969,6 +2019,67 @@ mod tests {
                 .unwrap(),
             0
         );
+        drop(state);
+        fs::remove_file(state_path(&base)).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn nextgen_retry_checks_live_personal_membership_and_skips_legacy_capacity() {
+        let root = temp_root("nextgen-retry");
+        let base = root.join("app.db");
+        let mut state = StateDb::open(&base).unwrap();
+        pending_non_kobo_operation(&mut state, "op-1", 500);
+        let mut appdb = retry_appdb(101);
+        appdb
+            .execute_batch(
+                "ALTER TABLE user ADD COLUMN has_own_library INTEGER NOT NULL DEFAULT 0;
+                 CREATE TABLE user_library_book (user_id INTEGER, book_id INTEGER);
+                 UPDATE shelf SET kobo_sync = 1 WHERE id = 8;
+                 INSERT INTO kobo_synced_books VALUES (7, 500);",
+            )
+            .unwrap();
+        let stored = shelf_target(&state.active_operations().unwrap()[0])
+            .unwrap()
+            .unwrap();
+        crate::appdb::validate_shelf_membership(&appdb, &stored, Some(500), Compatibility::NextGen)
+            .unwrap();
+
+        appdb
+            .execute("UPDATE user SET has_own_library = 1 WHERE id = 7", [])
+            .unwrap();
+        let error = retry_shelf_assignment(
+            &mut state,
+            &mut appdb,
+            "op-1",
+            &stored,
+            500,
+            Compatibility::NextGen,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("My Library"));
+        assert!(!crate::appdb::shelf_has_book(&appdb, &stored, 500).unwrap());
+        assert_eq!(
+            state.active_operations().unwrap()[0].phase,
+            Phase::ShelfPending
+        );
+
+        appdb
+            .execute("INSERT INTO user_library_book VALUES (7, 500)", [])
+            .unwrap();
+        assert!(
+            retry_shelf_assignment(
+                &mut state,
+                &mut appdb,
+                "op-1",
+                &stored,
+                500,
+                Compatibility::NextGen,
+            )
+            .unwrap()
+        );
+        assert!(crate::appdb::shelf_has_book(&appdb, &stored, 500).unwrap());
+        assert!(state.active_reservation_keys(7).unwrap().is_empty());
         drop(state);
         fs::remove_file(state_path(&base)).unwrap();
         fs::remove_dir(root).unwrap();

@@ -1,13 +1,16 @@
 use crate::utils::{get_valid_filename, now_utc_micro};
-use anyhow::Result;
-use rusqlite::{Connection, params};
+use crate::{Compatibility, deletion};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Cleans up orphaned data in both Calibre and Calibre-Web databases
 pub(crate) fn cleanup_databases(
     metadata_conn: &mut Connection,
     appdb_conn: Option<&mut Connection>,
-    calibre_library_path: &PathBuf,
+    calibre_library_path: &Path,
+    mode: Compatibility,
 ) -> Result<()> {
     println!("🧹 Starting database cleanup...");
 
@@ -39,22 +42,39 @@ pub(crate) fn cleanup_databases(
     }
 
     // Start transaction for metadata DB cleanup
-    let tx = metadata_conn.transaction()?;
+    let behavior = match mode {
+        Compatibility::NextGen => TransactionBehavior::Immediate,
+        Compatibility::Legacy => TransactionBehavior::Deferred,
+    };
+    let tx = metadata_conn.transaction_with_behavior(behavior)?;
 
     // Get all books and their paths from the database
-    let mut stmt = tx.prepare("SELECT id, path FROM books")?;
+    let book_query = if mode == Compatibility::NextGen && appdb_conn.is_some() {
+        "SELECT id, path, uuid FROM books"
+    } else {
+        "SELECT id, path, NULL FROM books"
+    };
+    let mut stmt = tx.prepare(book_query)?;
     let book_iter = stmt.query_map([], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
     })?;
 
     let mut orphaned_books = Vec::new();
+    let mut orphaned_uuids = HashMap::new();
     for book_result in book_iter {
-        let (book_id, db_path) = book_result?;
+        let (book_id, db_path, uuid) = book_result?;
         let path = PathBuf::from(&db_path);
 
         // Check if the book's directory exists and contains files
         if !book_paths.contains(&path) {
             orphaned_books.push(book_id);
+            if let Some(uuid) = uuid {
+                orphaned_uuids.insert(book_id, uuid);
+            }
         }
     }
 
@@ -132,196 +152,240 @@ pub(crate) fn cleanup_databases(
     check_data_name_mismatches(&tx, calibre_library_path)?;
     check_missing_covers(&tx, calibre_library_path)?;
 
-    // Commit metadata DB changes
-    tx.commit()?;
-
-    // Clean up Calibre-Web database if provided
-    if let Some(conn) = appdb_conn {
-        println!(
-            "
-🌐 Cleaning up Calibre-Web database..."
-        );
-        let tx = conn.transaction()?;
-
-        // Fix NULL datetime values that can cause TypeError
-        // Update shelf records where created is NULL but last_modified exists
-        let fixed = tx.execute(
-            "UPDATE shelf SET created = last_modified WHERE created IS NULL AND last_modified IS NOT NULL",
-            [],
-        )?;
-        if fixed > 0 {
-            println!(
-                " -> Fixed {} shelf records with missing created timestamp",
-                fixed
-            );
+    match (mode, appdb_conn) {
+        (Compatibility::NextGen, Some(conn)) => {
+            let app_tx = conn
+                .transaction_with_behavior(TransactionBehavior::Exclusive)
+                .context("Failed to lock app.db before cleanup")?;
+            cleanup_app_database(&app_tx, &tx, &orphaned_uuids, mode)?;
+            tx.commit()
+                .context("Failed to commit metadata.db cleanup")?;
+            app_tx
+                .commit()
+                .context("metadata.db cleanup committed, but app.db cleanup failed to commit")?;
         }
-
-        // Fix NULL last_modified values in shelf records
-        let fixed = tx.execute(
-            "UPDATE shelf SET last_modified = created WHERE last_modified IS NULL AND created IS NOT NULL",
-            [],
-        )?;
-        if fixed > 0 {
-            println!(
-                " -> Fixed {} shelf records with missing last_modified timestamp",
-                fixed
-            );
-        }
-
-        // Set both timestamps to current time if both are NULL
-        let now_micro = now_utc_micro();
-        let fixed = tx.execute(
-            "UPDATE shelf SET created = ?, last_modified = ? WHERE created IS NULL AND last_modified IS NULL",
-            params![now_micro, now_micro],
-        )?;
-        if fixed > 0 {
-            println!(" -> Fixed {} shelf records with no timestamps", fixed);
-        }
-
-        // Fix NULL timestamps in book_shelf_link
-        let fixed = tx.execute(
-            "UPDATE book_shelf_link SET date_added = ? WHERE date_added IS NULL",
-            params![now_micro],
-        )?;
-        if fixed > 0 {
-            println!(
-                " -> Fixed {} book shelf links with missing timestamp",
-                fixed
-            );
-        }
-
-        // Get valid book IDs from Calibre database
-        let mut valid_books = std::collections::HashSet::new();
-        {
-            let mut books_query = metadata_conn.prepare("SELECT id FROM books")?;
-            let book_iter = books_query.query_map([], |row| row.get::<_, i64>(0))?;
-
-            for book_id in book_iter {
-                valid_books.insert(book_id?);
+        (_, appdb_conn) => {
+            tx.commit()?;
+            if let Some(conn) = appdb_conn {
+                let app_tx = conn.transaction()?;
+                cleanup_app_database(&app_tx, metadata_conn, &orphaned_uuids, mode)?;
+                app_tx.commit()?;
             }
         }
-
-        // Build the valid book IDs list for SQLite IN clause
-        let valid_book_ids: String = valid_books
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-
-        // If there are no valid books, use a dummy value to prevent SQL syntax error
-        let valid_book_ids = if valid_book_ids.is_empty() {
-            "-1".to_string()
-        } else {
-            valid_book_ids
-        };
-
-        // First level: Clean up leaf tables that don't have dependencies
-
-        // Clean up downloads
-        let deleted = tx.execute(
-            &format!(
-                "DELETE FROM downloads WHERE book_id NOT IN ({})",
-                valid_book_ids
-            ),
-            [],
-        )?;
-        if deleted > 0 {
-            println!(" -> Removed {} orphaned download entries", deleted);
-        }
-
-        // Clean up archived books
-        let deleted = tx.execute(
-            &format!(
-                "DELETE FROM archived_book WHERE book_id NOT IN ({})",
-                valid_book_ids
-            ),
-            [],
-        )?;
-        if deleted > 0 {
-            println!(" -> Removed {} orphaned archived book entries", deleted);
-        }
-
-        // Clean up Kobo bookmarks before reading state
-        let deleted = tx.execute(
-            &format!(
-                "DELETE FROM kobo_bookmark WHERE kobo_reading_state_id IN (
-                SELECT id FROM kobo_reading_state WHERE book_id NOT IN ({})
-            )",
-                valid_book_ids
-            ),
-            [],
-        )?;
-        if deleted > 0 {
-            println!(" -> Removed {} orphaned Kobo bookmark entries", deleted);
-        }
-
-        // Clean up Kobo statistics before reading state
-        let deleted = tx.execute(
-            &format!(
-                "DELETE FROM kobo_statistics WHERE kobo_reading_state_id IN (
-                SELECT id FROM kobo_reading_state WHERE book_id NOT IN ({})
-            )",
-                valid_book_ids
-            ),
-            [],
-        )?;
-        if deleted > 0 {
-            println!(" -> Removed {} orphaned Kobo statistics entries", deleted);
-        }
-
-        // Clean up Kobo reading state after its dependents
-        let deleted = tx.execute(
-            &format!(
-                "DELETE FROM kobo_reading_state WHERE book_id NOT IN ({})",
-                valid_book_ids
-            ),
-            [],
-        )?;
-        if deleted > 0 {
-            println!(
-                " -> Removed {} orphaned Kobo reading state entries",
-                deleted
-            );
-        }
-
-        // Clean up Kobo synced books
-        let deleted = tx.execute(
-            &format!(
-                "DELETE FROM kobo_synced_books WHERE book_id NOT IN ({})",
-                valid_book_ids
-            ),
-            [],
-        )?;
-        if deleted > 0 {
-            println!(" -> Removed {} orphaned Kobo sync entries", deleted);
-        }
-
-        // Finally book shelf links and empty shelves
-        let deleted = tx.execute(
-            &format!(
-                "DELETE FROM book_shelf_link WHERE book_id NOT IN ({})",
-                valid_book_ids
-            ),
-            [],
-        )?;
-        if deleted > 0 {
-            println!(" -> Removed {} orphaned shelf links", deleted);
-        }
-
-        // Clean up empty shelves last
-        let deleted = tx.execute(
-            "DELETE FROM shelf WHERE NOT EXISTS (SELECT 1 FROM book_shelf_link WHERE shelf = shelf.id)",
-            [],
-        )?;
-        if deleted > 0 {
-            println!(" -> Removed {} empty shelves", deleted);
-        }
-
-        // Commit app DB changes
-        tx.commit()?;
     }
 
     println!("\n✨ Database cleanup complete!");
+    Ok(())
+}
+
+fn cleanup_app_database(
+    tx: &Transaction<'_>,
+    metadata: &Connection,
+    orphaned_uuids: &HashMap<i64, String>,
+    mode: Compatibility,
+) -> Result<()> {
+    println!("\n🌐 Cleaning up Calibre-Web database...");
+
+    // Fix NULL datetime values that can cause TypeError
+    // Update shelf records where created is NULL but last_modified exists
+    let fixed = tx.execute(
+        "UPDATE shelf SET created = last_modified WHERE created IS NULL AND last_modified IS NOT NULL",
+        [],
+    )?;
+    if fixed > 0 {
+        println!(
+            " -> Fixed {} shelf records with missing created timestamp",
+            fixed
+        );
+    }
+
+    // Fix NULL last_modified values in shelf records
+    let fixed = tx.execute(
+        "UPDATE shelf SET last_modified = created WHERE last_modified IS NULL AND created IS NOT NULL",
+        [],
+    )?;
+    if fixed > 0 {
+        println!(
+            " -> Fixed {} shelf records with missing last_modified timestamp",
+            fixed
+        );
+    }
+
+    // Set both timestamps to current time if both are NULL
+    let now_micro = now_utc_micro();
+    let fixed = tx.execute(
+        "UPDATE shelf SET created = ?, last_modified = ? WHERE created IS NULL AND last_modified IS NULL",
+        params![now_micro, now_micro],
+    )?;
+    if fixed > 0 {
+        println!(" -> Fixed {} shelf records with no timestamps", fixed);
+    }
+
+    // Fix NULL timestamps in book_shelf_link
+    let fixed = tx.execute(
+        "UPDATE book_shelf_link SET date_added = ? WHERE date_added IS NULL",
+        params![now_micro],
+    )?;
+    if fixed > 0 {
+        println!(
+            " -> Fixed {} book shelf links with missing timestamp",
+            fixed
+        );
+    }
+
+    // Get valid book IDs from Calibre database
+    let mut valid_books = std::collections::HashSet::new();
+    {
+        let mut books_query = metadata.prepare("SELECT id FROM books")?;
+        let book_iter = books_query.query_map([], |row| row.get::<_, i64>(0))?;
+
+        for book_id in book_iter {
+            valid_books.insert(book_id?);
+        }
+    }
+
+    // Build the valid book IDs list for SQLite IN clause
+    let valid_book_ids: String = valid_books
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    // If there are no valid books, use a dummy value to prevent SQL syntax error
+    let valid_book_ids = if valid_book_ids.is_empty() {
+        "-1".to_string()
+    } else {
+        valid_book_ids
+    };
+
+    // First level: Clean up leaf tables that don't have dependencies
+
+    // Clean up downloads
+    let deleted = tx.execute(
+        &format!(
+            "DELETE FROM downloads WHERE book_id NOT IN ({})",
+            valid_book_ids
+        ),
+        [],
+    )?;
+    if deleted > 0 {
+        println!(" -> Removed {} orphaned download entries", deleted);
+    }
+
+    // Clean up archived books
+    let deleted = tx.execute(
+        &format!(
+            "DELETE FROM archived_book WHERE book_id NOT IN ({})",
+            valid_book_ids
+        ),
+        [],
+    )?;
+    if deleted > 0 {
+        println!(" -> Removed {} orphaned archived book entries", deleted);
+    }
+
+    // Clean up Kobo bookmarks before reading state
+    let deleted = tx.execute(
+        &format!(
+            "DELETE FROM kobo_bookmark WHERE kobo_reading_state_id IN (
+            SELECT id FROM kobo_reading_state WHERE book_id NOT IN ({})
+        )",
+            valid_book_ids
+        ),
+        [],
+    )?;
+    if deleted > 0 {
+        println!(" -> Removed {} orphaned Kobo bookmark entries", deleted);
+    }
+
+    // Clean up Kobo statistics before reading state
+    let deleted = tx.execute(
+        &format!(
+            "DELETE FROM kobo_statistics WHERE kobo_reading_state_id IN (
+            SELECT id FROM kobo_reading_state WHERE book_id NOT IN ({})
+        )",
+            valid_book_ids
+        ),
+        [],
+    )?;
+    if deleted > 0 {
+        println!(" -> Removed {} orphaned Kobo statistics entries", deleted);
+    }
+
+    // Clean up Kobo reading state after its dependents
+    let deleted = tx.execute(
+        &format!(
+            "DELETE FROM kobo_reading_state WHERE book_id NOT IN ({})",
+            valid_book_ids
+        ),
+        [],
+    )?;
+    if deleted > 0 {
+        println!(
+            " -> Removed {} orphaned Kobo reading state entries",
+            deleted
+        );
+    }
+
+    let deleted = match mode {
+        Compatibility::NextGen => {
+            let orphaned = tx
+                .prepare(&format!(
+                    "SELECT DISTINCT book_id FROM kobo_synced_books WHERE book_id NOT IN ({valid_book_ids})"
+                ))?
+                .query_map([], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut deleted = 0;
+            for book_id in orphaned {
+                let metadata_uuid = orphaned_uuids.get(&book_id).map(String::as_str);
+                deleted += deletion::retire_kobo_sync(tx, book_id, metadata_uuid)?;
+            }
+            deleted
+        }
+        Compatibility::Legacy => tx.execute(
+            &format!("DELETE FROM kobo_synced_books WHERE book_id NOT IN ({valid_book_ids})"),
+            [],
+        )?,
+    };
+    if deleted > 0 {
+        println!(" -> Removed {} orphaned Kobo sync entries", deleted);
+    }
+
+    // Finally book shelf links and empty shelves
+    let deleted = tx.execute(
+        &format!(
+            "DELETE FROM book_shelf_link WHERE book_id NOT IN ({})",
+            valid_book_ids
+        ),
+        [],
+    )?;
+    if deleted > 0 {
+        println!(" -> Removed {} orphaned shelf links", deleted);
+    }
+
+    // Clean up empty shelves last
+    let deleted = match mode {
+        Compatibility::NextGen => {
+            let empty_shelves = tx
+                .prepare(
+                    "SELECT id FROM shelf WHERE NOT EXISTS (SELECT 1 FROM book_shelf_link WHERE shelf = shelf.id)",
+                )?
+                .query_map([], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut deleted = 0;
+            for shelf_id in empty_shelves {
+                deleted += deletion::remove_empty_shelf(tx, shelf_id, mode)?;
+            }
+            deleted
+        }
+        Compatibility::Legacy => tx.execute(
+            "DELETE FROM shelf WHERE NOT EXISTS (SELECT 1 FROM book_shelf_link WHERE shelf = shelf.id)",
+            [],
+        )?,
+    };
+    if deleted > 0 {
+        println!(" -> Removed {} empty shelves", deleted);
+    }
     Ok(())
 }
 

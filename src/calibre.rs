@@ -5,10 +5,11 @@ use crate::utils::{
     get_sorted_author, get_valid_filename, now_utc_micro, set_metadata_dirty,
     title_sort as compute_title_sort, validate_column_name, validate_id, validate_table_name,
 };
+use crate::{Compatibility, deletion};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -771,9 +772,10 @@ pub(crate) fn list_books(
 /// Deletes a book from the database and filesystem.
 pub(crate) fn delete_book(
     calibre_conn: &mut Connection,
-    appdb_conn: Option<&Connection>,
+    appdb_conn: Option<&mut Connection>,
     library_db_path: &Path,
     book_id: i64,
+    mode: Compatibility,
 ) -> Result<()> {
     // Validate book ID
     validate_id(book_id, "book")?;
@@ -782,69 +784,69 @@ pub(crate) fn delete_book(
     crate::utils::backup_database(library_db_path, "delete_book")
         .context("Failed to create database backup before deletion")?;
 
-    let book_info: Option<(String, String)> = calibre_conn
-        .query_row(
-            "SELECT title, path FROM books WHERE id = ?1",
-            params![book_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+    let (book_query, behavior) = match mode {
+        Compatibility::NextGen => (
+            "SELECT title, path, uuid FROM books WHERE id = ?1",
+            TransactionBehavior::Immediate,
+        ),
+        Compatibility::Legacy => (
+            "SELECT title, path, NULL FROM books WHERE id = ?1",
+            TransactionBehavior::Deferred,
+        ),
+    };
+    let tx = calibre_conn
+        .transaction_with_behavior(behavior)
+        .context("Failed to start deletion transaction")?;
+    let book_info: Option<(String, String, Option<String>)> = tx
+        .query_row(book_query, params![book_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()
         .with_context(|| format!("Failed to query book with ID {}", book_id))?;
 
-    let book_path_str = if let Some((title, path)) = book_info.as_ref() {
+    let book_path_str = if let Some((title, path, _)) = book_info.as_ref() {
         println!("You are about to delete:");
         println!("  ID:    {}", book_id);
         println!("  Title: {}", title);
-        path.clone()
+        path.as_str()
     } else {
         println!(
             "Warning: Book with ID {} not found in Calibre database. Attempting to clean up Calibre-Web shelves and filesystem.",
             book_id
         );
-        String::new()
+        ""
     };
 
     // Delete from DB. Triggers will handle linked tables.
-    let tx = calibre_conn
-        .transaction()
-        .context("Failed to start deletion transaction")?;
     let affected = tx
         .execute("DELETE FROM books WHERE id = ?1", params![book_id])
         .with_context(|| format!("Failed to delete book {} from database", book_id))?;
-    tx.commit()
-        .context("Failed to commit deletion transaction")?;
 
     if affected == 0 && book_info.is_some() {
         anyhow::bail!("No book found with ID {} to delete.", book_id);
     }
 
-    // Also delete from Calibre-Web shelves if app.db is provided
-    if let Some(conn) = appdb_conn {
-        let mut stmt = conn.prepare("SELECT shelf FROM book_shelf_link WHERE book_id = ?1")?;
-        let shelf_ids: Vec<i64> = stmt
-            .query_map(params![book_id], |row| row.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+    match (mode, appdb_conn) {
+        (Compatibility::NextGen, Some(conn)) => {
+            // Rollback-journal readers would otherwise defer lock contention until commit.
+            let app_tx = conn
+                .transaction_with_behavior(TransactionBehavior::Exclusive)
+                .context("Failed to lock app.db before deletion")?;
+            let metadata_uuid = book_info.as_ref().and_then(|(_, _, uuid)| uuid.as_deref());
+            deletion::retire_kobo_sync(&app_tx, book_id, metadata_uuid)?;
+            deletion::remove_book_from_shelves(&app_tx, book_id, mode)?;
 
-        conn.execute(
-            "DELETE FROM book_shelf_link WHERE book_id = ?1",
-            params![book_id],
-        )?;
-        println!(" -> Removed book from all Calibre-Web shelves.");
-
-        for shelf_id in shelf_ids {
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM book_shelf_link WHERE shelf = ?1",
-                params![shelf_id],
-                |row| row.get(0),
-            )?;
-            if count == 0 {
-                let shelf_name: String = conn.query_row(
-                    "SELECT name FROM shelf WHERE id = ?1",
-                    params![shelf_id],
-                    |row| row.get(0),
-                )?;
-                conn.execute("DELETE FROM shelf WHERE id = ?1", params![shelf_id])?;
-                println!(" -> Removed empty shelf '{}'.", shelf_name);
+            tx.commit()
+                .context("Failed to commit metadata.db deletion")?;
+            app_tx
+                .commit()
+                .context("metadata.db deletion committed, but app.db deletion failed to commit")?;
+        }
+        (_, appdb_conn) => {
+            tx.commit()
+                .context("Failed to commit deletion transaction")?;
+            if let Some(conn) = appdb_conn {
+                deletion::remove_book_from_shelves(conn, book_id, mode)?;
             }
         }
     }

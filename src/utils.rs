@@ -382,9 +382,9 @@ pub(crate) fn validate_column_name(column_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Creates a backup of a database file
+/// Creates a SQLite snapshot including committed changes in the write-ahead log.
 pub(crate) fn backup_database(db_path: &Path, operation_name: &str) -> Result<PathBuf> {
-    let timestamp = Local::now().format("%Y%m%d_%H%M%S");
+    let timestamp = Local::now().format("%Y%m%d_%H%M%S%6f");
     let backup_name = format!(
         "{}_backup_{}_{}.db",
         db_path
@@ -400,12 +400,25 @@ pub(crate) fn backup_database(db_path: &Path, operation_name: &str) -> Result<Pa
         .unwrap_or_else(|| Path::new("."))
         .join(backup_name);
 
-    fs::copy(db_path, &backup_path).with_context(|| {
-        format!(
-            "Failed to create backup of {:?} to {:?}",
-            db_path, backup_path
-        )
-    })?;
+    let source = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("Failed to open {db_path:?} for backup"))?;
+    source.busy_timeout(std::time::Duration::from_secs(5))?;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&backup_path)
+        .with_context(|| format!("Failed to reserve backup file {backup_path:?}"))?;
+    if let Err(error) = source.backup(rusqlite::MAIN_DB, &backup_path, None) {
+        let _ = fs::remove_file(&backup_path);
+        return Err(error)
+            .with_context(|| format!("Failed to create backup of {db_path:?} to {backup_path:?}"));
+    }
 
     println!(" -> Created database backup: {:?}", backup_path);
     Ok(backup_path)

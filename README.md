@@ -1,6 +1,6 @@
 # Calibre-Web-Helper
 
-Calibre-Web-Helper adds EPUB and KEPUB files to an existing Calibre library from the command line. It can also place books on existing Calibre-Web shelves, so routine book imports do not require the web interface.
+Calibre-Web-Helper adds EPUB and KEPUB files to an existing Calibre library from the command line. It can also place books on existing shelves. The tool defaults to Calibre-Web-NextGen. Pass the global `--legacy` flag when using stock Calibre-Web.
 
 ## Examples
 
@@ -30,17 +30,19 @@ calibre-web-helper \
 
 ## Adding books safely
 
-Before an add, the helper finds the exact username and verifies that the user owns the named shelf. It never creates a user or shelf. For a non-Kobo shelf, it prints a notice and skips the Kobo backlog check.
+Before an add, the helper finds the exact username and verifies that the user owns the named shelf. The user and shelf must already exist. For a NextGen shelf owner using My Library, the book must also belong to that user's personal library. Import a new book without a shelf, then add it to the user's My Library through NextGen before assigning it to a shelf.
 
-For Kobo-enabled shelves, the helper counts distinct unsynced books, planned first-time memberships, and active reservations. It rejects an add if the total would exceed 100. An existing membership changes nothing, including its timestamp. The helper refuses to assign an already-synced book to a new Kobo shelf because Calibre-Web's pagination bug makes that operation unsafe.
+NextGen handles Kobo pagination per device, including batches larger than 100 books and books previously synced to the account. With `--legacy`, EPUB imports to Kobo-enabled shelves count distinct unsynced books, planned first-time memberships, and active reservations. They reject an add if the total would exceed 100 or the book was already synced and would be assigned to a new Kobo shelf. An existing shelf membership keeps its original timestamp in both modes.
 
 Directory imports run in sorted order. An empty directory is an error unless you pass `--allow-empty`. The helper reports each invalid file but continues with valid files. Any failure makes the command exit nonzero. `--dry-run` validates the input but changes no database or library file and creates no helper lock.
 
-Each write takes `<app.db>.calibre-web-helper.lock`. Without an app database, it takes `<metadata.db>.calibre-web-helper.lock` instead. The helper keeps and reuses this small lock file.
+A mutating EPUB import takes `<app.db>.calibre-web-helper.lock`. Without an app database, it takes `<metadata.db>.calibre-web-helper.lock` instead. The helper keeps and reuses this small lock file.
 
-Before publishing files, the helper writes a recovery record to `<app.db>.calibre-web-helper-state.sqlite3`. The record includes database facts, the Kobo capacity reservation, and the paths and hashes for staged, final, and backup files.
+Before publishing files, the helper writes a recovery record to `<app.db>.calibre-web-helper-state.sqlite3`. The record includes database facts, the paths and hashes for staged, final, and backup files, and any applicable legacy Kobo capacity reservation.
 
-After an interruption, the next write reads that record. It resumes only when the hashes and database state prove one safe outcome. Otherwise, it marks the operation `recovery_blocked` and stops for operator review. Recovery does not combine the two application databases into one SQLite transaction. Keep normal library backups.
+After an interruption, the next mutating `add` reads that record and applies the compatibility mode of the new command. Use the mode appropriate for the current app database. Recovery resumes when the hashes and database state prove one safe outcome. If the evidence is inconclusive, the helper marks the operation `recovery_blocked` and stops for operator review. The two databases commit separately. Keep normal library backups.
+
+When NextGen cleanup removes an empty shelf, the helper removes its OPDS exposure and records the shelf deletion for Kobo. Book deletion and database cleanup preserve known Kobo book UUIDs in deletion records so devices can process the removal on a later sync. If a synced book's UUID is unavailable, the helper keeps its ledger entry.
 
 ## License
 

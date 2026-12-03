@@ -11,18 +11,33 @@ mod appdb;
 mod calibre;
 mod cleanup;
 mod db;
+mod deletion;
 mod epub;
 mod models;
 mod recovery;
 mod safety;
 mod utils;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Compatibility {
+    NextGen,
+    Legacy,
+}
+
 fn library_dir(metadata_file: &Path) -> &Path {
     metadata_file.parent().unwrap_or_else(|| Path::new("."))
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    run(Cli::parse())
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let mode = if cli.legacy {
+        Compatibility::Legacy
+    } else {
+        Compatibility::NextGen
+    };
 
     // For some commands, metadata_file is not required
     let needs_metadata = !matches!(
@@ -93,6 +108,7 @@ fn main() -> Result<()> {
                         username.as_deref(),
                         true,
                         true,
+                        mode,
                     )?;
                     let lock_base = cli.appdb_file.as_deref().unwrap_or(metadata_file);
                     let _lock = if dry_run {
@@ -113,6 +129,7 @@ fn main() -> Result<()> {
                             username.as_deref(),
                             true,
                             false,
+                            mode,
                         )?
                     };
                     add_book_flow(
@@ -123,6 +140,7 @@ fn main() -> Result<()> {
                         &paths[0],
                         target.target.as_ref(),
                         dry_run,
+                        mode,
                     )?;
                 }
                 (None, Some(epub_dir)) => {
@@ -137,6 +155,7 @@ fn main() -> Result<()> {
                             username: username.as_deref(),
                             dry_run,
                             allow_empty,
+                            mode,
                         },
                     )?;
                 }
@@ -176,7 +195,20 @@ fn main() -> Result<()> {
                 .as_mut()
                 .context("--metadata-file is required for delete command")?;
             let metadata_file = metadata_file.as_ref().unwrap();
-            calibre::delete_book(calibre_conn, appdb_conn.as_ref(), metadata_file, book_id)?;
+            if mode == Compatibility::NextGen
+                && let Some(appdb_path) = cli.appdb_file.as_ref()
+            {
+                crate::utils::validate_id(book_id, "book")?;
+                crate::utils::backup_database(appdb_path, "delete_book")
+                    .context("Failed to back up app.db before deletion")?;
+            }
+            calibre::delete_book(
+                calibre_conn,
+                appdb_conn.as_mut(),
+                metadata_file,
+                book_id,
+                mode,
+            )?;
         }
         Commands::CleanShelves => {
             let calibre_conn = calibre_conn
@@ -188,7 +220,7 @@ fn main() -> Result<()> {
                     crate::utils::backup_database(appdb_path, "clean_shelves")
                         .context("Failed to backup app.db")?;
                 }
-                appdb::clean_empty_shelves(conn, calibre_conn)?;
+                appdb::clean_empty_shelves(conn, calibre_conn, mode)?;
             }
         }
         Commands::InspectDb => {
@@ -216,7 +248,8 @@ fn main() -> Result<()> {
             cleanup::cleanup_databases(
                 calibre_conn,
                 appdb_conn.as_mut(),
-                &library_dir(metadata_file).to_path_buf(),
+                library_dir(metadata_file),
+                mode,
             )?;
         }
         Commands::FixKoboSync { action } => {
@@ -250,16 +283,14 @@ fn main() -> Result<()> {
                 .context("metadata-file is required")?;
             let appdb_path = cli.appdb_file.as_ref().context("appdb-file is required")?;
 
-            appdb::diagnose_kobo_sync(appdb_path, metadata_path)?;
+            appdb::diagnose_kobo_sync(appdb_path, metadata_path, mode)?;
         }
         Commands::AddToShelf {
             book_id,
             shelf,
             username,
         } => {
-            let appdb_path = cli.appdb_file.as_ref().context("appdb-file is required")?;
-            let mut appdb_conn =
-                appdb::open_appdb(Some(appdb_path))?.context("Failed to open app.db")?;
+            let appdb_conn = appdb_conn.as_mut().context("--appdb-file is required")?;
 
             // Validate the book exists in metadata.db if available
             if let Some(ref _metadata_file) = metadata_file {
@@ -271,12 +302,12 @@ fn main() -> Result<()> {
             }
 
             appdb::add_existing_book_to_shelf(
-                &mut appdb_conn,
+                appdb_conn,
                 book_id,
                 &shelf,
                 username.as_deref(),
-            )
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+                mode,
+            )?;
         }
     }
 
@@ -327,6 +358,7 @@ fn preflight_adds(
     username: Option<&str>,
     fail_item_error: bool,
     announce: bool,
+    mode: Compatibility,
 ) -> Result<AddPreflight> {
     let target = match shelf_name {
         Some(name) => Some(appdb::resolve_existing_shelf(
@@ -337,10 +369,22 @@ fn preflight_adds(
         None => None,
     };
 
+    let shelf = target.as_ref().zip(appdb_conn);
     let mut books = Vec::new();
     let mut rejected = HashMap::new();
     for path in paths {
-        match preflight_book(calibre_conn, library_db_path, path) {
+        let book = preflight_book(calibre_conn, library_db_path, path).and_then(|book| {
+            if let Some((target, appdb)) = shelf {
+                appdb::validate_shelf_membership(
+                    appdb,
+                    target,
+                    book.existing.as_ref().map(|(id, _)| *id),
+                    mode,
+                )?;
+            }
+            Ok(book)
+        });
+        match book {
             Ok(book) => books.push(book),
             Err(error) if fail_item_error => return Err(error),
             Err(error) => {
@@ -358,8 +402,8 @@ fn preflight_adds(
             rejected,
         });
     };
-    if !target.kobo_sync {
-        if announce {
+    if mode == Compatibility::NextGen || !target.kobo_sync {
+        if announce && mode == Compatibility::Legacy {
             println!(
                 "ℹ️  Shelf '{}' for user '{}' is not Kobo-enabled; the Kobo backlog guard is not applicable.",
                 target.shelf_name, target.username
@@ -419,6 +463,7 @@ fn preflight_adds(
 }
 
 /// Handles the flow for adding a new book.
+#[allow(clippy::too_many_arguments)]
 fn add_book_flow(
     calibre_conn: &mut Connection,
     appdb_conn: Option<&mut Connection>,
@@ -427,6 +472,7 @@ fn add_book_flow(
     epub_file: &Path,
     shelf_target: Option<&appdb::ShelfTarget>,
     dry_run: bool,
+    mode: Compatibility,
 ) -> Result<()> {
     if !epub_file.exists() {
         anyhow::bail!("The specified EPUB file does not exist.");
@@ -473,6 +519,7 @@ fn add_book_flow(
             epub_file,
             &metadata,
             shelf_target,
+            mode,
         )?
     };
 
@@ -569,6 +616,7 @@ struct AddDirectoryOptions<'a> {
     username: Option<&'a str>,
     dry_run: bool,
     allow_empty: bool,
+    mode: Compatibility,
 }
 
 fn add_directory_flow(
@@ -617,7 +665,7 @@ fn add_directory_flow(
     // Sort files for consistent processing order
     epub_files.sort();
 
-    let preflight = preflight_adds(
+    let mut preflight = preflight_adds(
         calibre_conn,
         appdb_conn.as_deref(),
         options.appdb_path,
@@ -627,13 +675,16 @@ fn add_directory_flow(
         options.username,
         false,
         true,
+        options.mode,
     )?;
     let lock_base = options.appdb_path.unwrap_or(options.library_db_path);
-    let _lock = safety::acquire_add_lock(lock_base, options.dry_run)?;
-    let preflight = if options.dry_run {
-        preflight
+    let _lock = if preflight.rejected.len() == epub_files.len() {
+        None
     } else {
-        preflight_adds(
+        safety::acquire_add_lock(lock_base, options.dry_run)?
+    };
+    if _lock.is_some() {
+        preflight = preflight_adds(
             calibre_conn,
             appdb_conn.as_deref(),
             options.appdb_path,
@@ -643,8 +694,9 @@ fn add_directory_flow(
             options.username,
             false,
             false,
-        )?
-    };
+            options.mode,
+        )?;
+    }
 
     println!("📚 Found {} EPUB file(s) to process:", epub_files.len());
     for file in &epub_files {
@@ -681,6 +733,7 @@ fn add_directory_flow(
             epub_file,
             preflight.target.as_ref(),
             options.dry_run,
+            options.mode,
         ) {
             Ok(()) => {
                 successful += 1;
@@ -734,6 +787,39 @@ mod integration_tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Fixture {
+        fn shelved_import(&self) -> Cli {
+            Cli::try_parse_from([
+                "helper",
+                "--metadata-file",
+                self.metadata_path.to_str().unwrap(),
+                "--appdb-file",
+                self.appdb_path.to_str().unwrap(),
+                "--epub-file",
+                self.epub_path.to_str().unwrap(),
+                "add",
+                "--shelf",
+                "KoboMelissa",
+                "--username",
+                "melissa",
+            ])
+            .unwrap()
+        }
+
+        fn nextgen_appdb(&self) -> Connection {
+            let appdb = db::open_appdb(&self.appdb_path).unwrap();
+            appdb
+                .execute_batch(
+                    "ALTER TABLE user ADD COLUMN has_own_library INTEGER NOT NULL DEFAULT 0;
+                     CREATE TABLE user_library_book(user_id INTEGER, book_id INTEGER,
+                         UNIQUE(user_id, book_id));
+                     ALTER TABLE kobo_synced_books ADD COLUMN book_uuid TEXT;",
+                )
+                .unwrap();
+            appdb
         }
     }
 
@@ -839,6 +925,94 @@ mod integration_tests {
     }
 
     #[test]
+    fn nextgen_cli_imports_above_100_and_reshelves_a_ledger_listed_book() {
+        let fixture = fixture(100);
+        let appdb = fixture.nextgen_appdb();
+        run(fixture.shelved_import()).unwrap();
+
+        let metadata = db::open_calibre_db(&fixture.metadata_path).unwrap();
+        let book_id: i64 = metadata
+            .query_row("SELECT id FROM books", [], |row| row.get(0))
+            .unwrap();
+        let count_links = || {
+            appdb
+                .query_row("SELECT COUNT(*) FROM book_shelf_link", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count_links(), 101);
+        appdb
+            .execute("DELETE FROM book_shelf_link WHERE book_id = ?1", [book_id])
+            .unwrap();
+        appdb
+            .execute(
+                "INSERT INTO kobo_synced_books(user_id, book_id, book_uuid)
+                 VALUES (7, ?1, 'delivered-uuid')",
+                [book_id],
+            )
+            .unwrap();
+        run(fixture.shelved_import()).unwrap();
+        assert_eq!(count_links(), 101);
+        assert_eq!(
+            appdb
+                .query_row(
+                    "SELECT book_uuid FROM kobo_synced_books WHERE user_id = 7 AND book_id = ?1",
+                    [book_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "delivered-uuid"
+        );
+    }
+
+    #[test]
+    fn nextgen_cli_rejects_a_new_book_for_a_personal_shelf_before_writing() {
+        let fixture = fixture(0);
+        fixture
+            .nextgen_appdb()
+            .execute("UPDATE user SET has_own_library = 1 WHERE id = 7", [])
+            .unwrap();
+        let metadata_before = fs::read(&fixture.metadata_path).unwrap();
+        let appdb_before = fs::read(&fixture.appdb_path).unwrap();
+        let entry_count = fs::read_dir(&fixture.root).unwrap().count();
+
+        let error = run(fixture.shelved_import()).unwrap_err();
+        assert!(format!("{error:#}").contains("owner's NextGen My Library"));
+
+        let mut directory_import = fixture.shelved_import();
+        directory_import.epub_file = None;
+        directory_import.epub_dir = Some(fixture.root.clone());
+        let error = run(directory_import).unwrap_err();
+        assert!(error.to_string().contains("1 failed item(s) out of 1"));
+
+        assert_eq!(fs::read(&fixture.metadata_path).unwrap(), metadata_before);
+        assert_eq!(fs::read(&fixture.appdb_path).unwrap(), appdb_before);
+        assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), entry_count);
+    }
+
+    #[test]
+    fn database_backup_includes_commits_in_the_wal() {
+        let fixture = fixture(0);
+        let appdb = db::open_appdb(&fixture.appdb_path).unwrap();
+        appdb.pragma_update(None, "journal_mode", "WAL").unwrap();
+        appdb.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        appdb
+            .execute("UPDATE shelf SET name = 'Committed to WAL'", [])
+            .unwrap();
+        assert!(fs::metadata(fixture.root.join("app.db-wal")).unwrap().len() > 0);
+
+        let snapshot = utils::backup_database(&fixture.appdb_path, "test").unwrap();
+        let backup = db::open_appdb(&snapshot).unwrap();
+        assert_eq!(
+            backup
+                .query_row("SELECT name FROM shelf", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "Committed to WAL"
+        );
+    }
+
+    #[test]
     fn real_add_at_99_unsynced_publishes_book_cover_shelf_and_cleans_recovery() {
         let fixture = fixture(99);
         let mut metadata = db::open_calibre_db(&fixture.metadata_path).unwrap();
@@ -853,6 +1027,7 @@ mod integration_tests {
             Some("melissa"),
             true,
             false,
+            Compatibility::Legacy,
         )
         .unwrap()
         .target
@@ -866,6 +1041,7 @@ mod integration_tests {
             &fixture.epub_path,
             Some(&target),
             false,
+            Compatibility::Legacy,
         )
         .unwrap();
         let (book_id, path, has_cover): (i64, String, bool) = metadata
@@ -927,6 +1103,7 @@ mod integration_tests {
             &fixture.epub_path,
             Some(&target),
             true,
+            Compatibility::Legacy,
         )
         .unwrap();
         drop(metadata);
@@ -957,6 +1134,7 @@ mod integration_tests {
             Some("melissa"),
             true,
             false,
+            Compatibility::Legacy,
         )
         .unwrap_err();
         assert!(
@@ -994,6 +1172,7 @@ mod integration_tests {
                 username: Some("melissa"),
                 dry_run: false,
                 allow_empty: false,
+                mode: Compatibility::Legacy,
             },
         )
         .unwrap_err();
@@ -1036,6 +1215,7 @@ mod integration_tests {
                 &fixture.epub_path,
                 None,
                 false,
+                Compatibility::Legacy,
             )
             .unwrap();
         }
@@ -1069,6 +1249,7 @@ mod integration_tests {
                 username: Some("melissa"),
                 dry_run: false,
                 allow_empty: false,
+                mode: Compatibility::Legacy,
             },
         )
         .unwrap_err();

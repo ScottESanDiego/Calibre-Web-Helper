@@ -1,6 +1,6 @@
 [package]
 name = "calibre-web-helper"
-version = "0.2.2"
+version = "0.3.0"
 authors = ["ScottESanDiego"]
 edition = "2024"
 rust-version = "1.98.1"

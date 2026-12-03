@@ -1,3 +1,4 @@
+use crate::Compatibility;
 use crate::utils::{format_timestamp_micro, validate_id};
 use anyhow::{Context, Result};
 use chrono::{Duration, NaiveDateTime, Utc};
@@ -35,7 +36,7 @@ pub(crate) fn revalidate_shelf_target(
                     username: row.get(1)?,
                     shelf_id: row.get(2)?,
                     shelf_name: row.get(3)?,
-                    kobo_sync: row.get::<_, i64>(4)? == 1,
+                    kobo_sync: row.get::<_, Option<i64>>(4)? == Some(1),
                 })
             },
         )
@@ -65,7 +66,7 @@ pub(crate) fn resolve_existing_shelf(
         .optional()?
         .context("Default admin user with ID 1 not found")?
     };
-    let (shelf_id, kobo_sync): (i64, i64) = conn
+    let (shelf_id, kobo_sync): (i64, Option<i64>) = conn
         .query_row(
             "SELECT id, kobo_sync FROM shelf WHERE name = ?1 AND user_id = ?2",
             params![shelf_name, user_id],
@@ -83,7 +84,7 @@ pub(crate) fn resolve_existing_shelf(
         shelf_id,
         shelf_name: shelf_name.to_owned(),
         username: resolved_username,
-        kobo_sync: kobo_sync == 1,
+        kobo_sync: kobo_sync == Some(1),
     })
 }
 
@@ -102,10 +103,49 @@ pub(crate) fn shelf_has_book(
         .is_some())
 }
 
+pub(crate) fn validate_shelf_membership(
+    conn: &Connection,
+    target: &ShelfTarget,
+    book_id: Option<i64>,
+    mode: Compatibility,
+) -> Result<()> {
+    if mode == Compatibility::Legacy {
+        return Ok(());
+    }
+
+    let has_own_library: bool = conn
+        .query_row(
+            "SELECT COALESCE(has_own_library, 0) FROM user WHERE id = ?1",
+            [target.user_id],
+            |row| row.get(0),
+        )
+        .context("Could not read the shelf owner's NextGen library mode. Use --legacy for stock Calibre-Web")?;
+    if !has_own_library {
+        return Ok(());
+    }
+
+    let has_membership = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM user_library_book WHERE user_id = ?1 AND book_id = ?2)",
+            params![target.user_id, book_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .context("Could not check the shelf owner's NextGen My Library membership")?;
+    if !has_membership {
+        anyhow::bail!(
+            "Shelf '{}' for '{}' requires an existing book in the owner's NextGen My Library",
+            target.shelf_name,
+            target.username
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn add_book_to_resolved_shelf(
     conn: &mut Connection,
     target: &ShelfTarget,
     book_id: i64,
+    mode: Compatibility,
 ) -> Result<bool> {
     validate_id(book_id, "book")?;
     let tx = conn
@@ -115,6 +155,7 @@ pub(crate) fn add_book_to_resolved_shelf(
     if current.kobo_sync != target.kobo_sync {
         anyhow::bail!("Resolved shelf Kobo status changed before it could be updated");
     }
+    validate_shelf_membership(&tx, &current, Some(book_id), mode)?;
     let exists = tx
         .query_row(
             "SELECT 1 FROM book_shelf_link WHERE book_id = ?1 AND shelf = ?2",
@@ -322,6 +363,7 @@ fn add_book_to_shelf_core(
     shelf_name: &str,
     username: Option<&str>,
     allow_duplicates: bool,
+    mode: Compatibility,
 ) -> Result<bool> {
     validate_id(book_id, "book").context("Invalid book ID for shelf operation")?;
 
@@ -333,10 +375,17 @@ fn add_book_to_shelf_core(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .context("Failed to start shelf operation transaction")?;
 
-    let user_id =
-        resolve_user_id(&tx, username).context("Failed to resolve user ID for shelf operation")?;
-    let shelf_id = find_shelf(&tx, shelf_name, user_id, username)
-        .with_context(|| format!("Failed to find shelf '{}'", shelf_name))?;
+    let (user_id, shelf_id) = if mode == Compatibility::NextGen {
+        let target = resolve_existing_shelf(&tx, shelf_name, username)?;
+        validate_shelf_membership(&tx, &target, Some(book_id), mode)?;
+        (target.user_id, target.shelf_id)
+    } else {
+        let user_id = resolve_user_id(&tx, username)
+            .context("Failed to resolve user ID for shelf operation")?;
+        let shelf_id = find_shelf(&tx, shelf_name, user_id, username)
+            .with_context(|| format!("Failed to find shelf '{}'", shelf_name))?;
+        (user_id, shelf_id)
+    };
 
     // Check if the link already exists to prevent duplicates
     let link_exists: bool = tx
@@ -566,6 +615,7 @@ pub(crate) fn inspect_databases(
 pub(crate) fn clean_empty_shelves(
     appdb_conn: &mut Connection,
     calibre_conn: &Connection,
+    mode: Compatibility,
 ) -> Result<()> {
     println!("🧹 Cleaning empty shelves from Calibre-Web...");
 
@@ -636,13 +686,7 @@ pub(crate) fn clean_empty_shelves(
     }
 
     for (shelf_id, shelf_name) in &shelves {
-        let count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM book_shelf_link WHERE shelf = ?1",
-            params![shelf_id],
-            |row| row.get(0),
-        )?;
-        if count == 0 {
-            tx.execute("DELETE FROM shelf WHERE id = ?1", params![shelf_id])?;
+        if crate::deletion::remove_empty_shelf(&tx, *shelf_id, mode)? > 0 {
             empty_shelf_ids.push((*shelf_id, shelf_name.clone()));
         }
     }
@@ -659,7 +703,11 @@ pub(crate) fn clean_empty_shelves(
 }
 
 /// Provides detailed diagnostics for Kobo sync setup
-pub(crate) fn diagnose_kobo_sync(appdb_path: &Path, metadata_path: &Path) -> Result<()> {
+pub(crate) fn diagnose_kobo_sync(
+    appdb_path: &Path,
+    metadata_path: &Path,
+    mode: Compatibility,
+) -> Result<()> {
     let appdb_conn = crate::db::open_appdb(appdb_path)?;
     let calibre_conn = crate::db::open_calibre_db(metadata_path)?;
     println!("🔍 Kobo Sync Diagnostic Report");
@@ -705,15 +753,17 @@ pub(crate) fn diagnose_kobo_sync(appdb_path: &Path, metadata_path: &Path) -> Res
         Ok((
             row.get::<_, i64>("id")?,
             row.get::<_, String>("name")?,
+            row.get::<_, Option<i64>>("user_id")?,
             row.get::<_, Option<String>>("username")?,
-            row.get::<_, String>("created")?,
-            row.get::<_, String>("last_modified")?,
+            row.get::<_, Option<String>>("created")?,
+            row.get::<_, Option<String>>("last_modified")?,
             row.get::<_, i64>("book_count")?,
         ))
     })?;
 
     for shelf_result in shelf_rows {
-        let (shelf_id, shelf_name, username, created, last_modified, book_count) = shelf_result?;
+        let (shelf_id, shelf_name, user_id, username, created, last_modified, book_count) =
+            shelf_result?;
         let username = username.unwrap_or_else(|| "Unknown".to_string());
         println!(
             "  - {} (ID: {}) - Owner: {} - Books: {}",
@@ -721,7 +771,8 @@ pub(crate) fn diagnose_kobo_sync(appdb_path: &Path, metadata_path: &Path) -> Res
         );
         println!(
             "    Created: {} | Last Modified: {}",
-            created, last_modified
+            created.as_deref().unwrap_or("Unknown"),
+            last_modified.as_deref().unwrap_or("Unknown")
         );
 
         // Show books on this shelf
@@ -735,7 +786,7 @@ pub(crate) fn diagnose_kobo_sync(appdb_path: &Path, metadata_path: &Path) -> Res
         let book_rows = book_stmt.query_map([shelf_id], |row| {
             Ok((
                 row.get::<_, i64>("book_id")?,
-                row.get::<_, String>("date_added")?,
+                row.get::<_, Option<String>>("date_added")?,
                 row.get::<_, i64>("order")?,
             ))
         })?;
@@ -750,35 +801,12 @@ pub(crate) fn diagnose_kobo_sync(appdb_path: &Path, metadata_path: &Path) -> Res
                 })
                 .unwrap_or_else(|_| format!("Unknown (ID: {})", book_id));
 
-            // Check sync status
-            let in_sync_table: bool = appdb_conn
-                .query_row(
-                    "SELECT 1 FROM kobo_synced_books WHERE book_id = ?1",
-                    [book_id],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .is_some();
-
-            let has_reading_state: bool = appdb_conn
-                .query_row(
-                    "SELECT 1 FROM kobo_reading_state WHERE book_id = ?1",
-                    [book_id],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .is_some();
-
-            let sync_status = match (in_sync_table, has_reading_state) {
-                (true, true) => "✅ Full sync setup",
-                (true, false) => "⚠️  Missing reading state",
-                (false, true) => "⚠️  Missing sync entry",
-                (false, false) => "❌ No sync setup",
-            };
-
             println!(
                 "    [{}] {} - {} (Added: {})",
-                order, book_title, sync_status, date_added
+                order,
+                book_title,
+                kobo_sync_status(&appdb_conn, book_id, user_id, mode)?,
+                date_added.as_deref().unwrap_or("Unknown")
             );
         }
     }
@@ -793,6 +821,46 @@ pub(crate) fn diagnose_kobo_sync(appdb_path: &Path, metadata_path: &Path) -> Res
     Ok(())
 }
 
+fn kobo_sync_status(
+    conn: &Connection,
+    book_id: i64,
+    user_id: Option<i64>,
+    mode: Compatibility,
+) -> Result<&'static str> {
+    if mode == Compatibility::NextGen && user_id.is_none() {
+        return Ok("No shelf owner for account records");
+    }
+
+    let read_status =
+        |row: &rusqlite::Row<'_>| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?));
+    let (synced, reading_state) = match mode {
+        Compatibility::NextGen => conn.query_row(
+            "SELECT
+                EXISTS (SELECT 1 FROM kobo_synced_books WHERE book_id = ?1 AND user_id = ?2),
+                EXISTS (SELECT 1 FROM kobo_reading_state WHERE book_id = ?1 AND user_id = ?2)",
+            params![book_id, user_id],
+            read_status,
+        ),
+        Compatibility::Legacy => conn.query_row(
+            "SELECT
+                EXISTS (SELECT 1 FROM kobo_synced_books WHERE book_id = ?1),
+                EXISTS (SELECT 1 FROM kobo_reading_state WHERE book_id = ?1)",
+            [book_id],
+            read_status,
+        ),
+    }?;
+    Ok(match (mode, synced, reading_state) {
+        (Compatibility::NextGen, true, true) => "Account sync entry and reading state recorded",
+        (Compatibility::NextGen, true, false) => "Account sync entry recorded, no reading state",
+        (Compatibility::NextGen, false, true) => "Account reading state recorded, no sync entry",
+        (Compatibility::NextGen, false, false) => "No account sync entry or reading state",
+        (Compatibility::Legacy, true, true) => "✅ Full sync setup",
+        (Compatibility::Legacy, true, false) => "⚠️  Missing reading state",
+        (Compatibility::Legacy, false, true) => "⚠️  Missing sync entry",
+        (Compatibility::Legacy, false, false) => "❌ No sync setup",
+    })
+}
+
 /// Adds an existing book to a shelf in the Calibre-Web database (like Calibre-Web does).
 /// This function only operates on app.db and assumes the book already exists in metadata.db.
 pub(crate) fn add_existing_book_to_shelf(
@@ -800,6 +868,7 @@ pub(crate) fn add_existing_book_to_shelf(
     book_id: i64,
     shelf_name: &str,
     username: Option<&str>,
+    mode: Compatibility,
 ) -> Result<()> {
     // Validate book ID
     validate_id(book_id, "book").context("Cannot add book to shelf: invalid book ID")?;
@@ -807,7 +876,7 @@ pub(crate) fn add_existing_book_to_shelf(
     // Note: We can't validate against metadata.db here since we only have app.db connection
     // The caller should ensure the book exists in the Calibre database
 
-    let was_added = add_book_to_shelf_core(conn, book_id, shelf_name, username, false)?;
+    let was_added = add_book_to_shelf_core(conn, book_id, shelf_name, username, false, mode)?;
 
     if was_added {
         println!(
@@ -911,7 +980,8 @@ mod tests {
         )
         .unwrap();
 
-        add_existing_book_to_shelf(&mut conn, 9, "Kobo", Some("reader")).unwrap();
+        add_existing_book_to_shelf(&mut conn, 9, "Kobo", Some("reader"), Compatibility::Legacy)
+            .unwrap();
 
         let values: (String, String) = conn
             .query_row(
@@ -929,6 +999,132 @@ mod tests {
             })
             .unwrap();
         assert_eq!(state_count, 0);
+    }
+
+    #[test]
+    fn nextgen_personal_shelf_requires_membership_for_its_owner() {
+        let mut conn = appdb_fixture(true);
+        conn.execute_batch(
+            "ALTER TABLE user ADD COLUMN has_own_library INTEGER NOT NULL DEFAULT 0;
+             CREATE TABLE user_library_book (
+                user_id INTEGER NOT NULL REFERENCES user(id),
+                book_id INTEGER NOT NULL,
+                UNIQUE(user_id, book_id)
+             );
+             UPDATE user SET has_own_library = 1 WHERE id = 1;
+             INSERT INTO user (id, name) VALUES (2, 'other');
+             INSERT INTO shelf (id, name, is_public, user_id, kobo_sync)
+                VALUES (1, 'Personal', 0, 1, 1), (2, 'Whole', 0, 2, 0);
+             INSERT INTO user_library_book (user_id, book_id) VALUES (2, 9);",
+        )
+        .unwrap();
+        let target = resolve_existing_shelf(&conn, "Personal", Some("reader")).unwrap();
+
+        let error =
+            validate_shelf_membership(&conn, &target, None, Compatibility::NextGen).unwrap_err();
+        assert!(error.to_string().contains("My Library"));
+        assert!(
+            add_existing_book_to_shelf(&mut conn, 9, "Personal", None, Compatibility::NextGen)
+                .is_err()
+        );
+        assert!(!shelf_has_book(&conn, &target, 9).unwrap());
+
+        conn.execute(
+            "INSERT INTO user_library_book (user_id, book_id) VALUES (1, 9)",
+            [],
+        )
+        .unwrap();
+        add_existing_book_to_shelf(&mut conn, 9, "Personal", None, Compatibility::NextGen).unwrap();
+        assert!(shelf_has_book(&conn, &target, 9).unwrap());
+        add_existing_book_to_shelf(
+            &mut conn,
+            10,
+            "Whole",
+            Some("other"),
+            Compatibility::NextGen,
+        )
+        .unwrap();
+        add_existing_book_to_shelf(&mut conn, 10, "Personal", None, Compatibility::Legacy).unwrap();
+        assert!(shelf_has_book(&conn, &target, 10).unwrap());
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM user_library_book", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn nextgen_kobo_diagnostics_scope_records_to_the_shelf_owner() {
+        let conn = appdb_fixture(true);
+        conn.execute_batch(
+            "CREATE TABLE kobo_synced_books (user_id INTEGER, book_id INTEGER, book_uuid TEXT);
+             INSERT INTO kobo_synced_books VALUES (2, 9, 'book-uuid');
+             INSERT INTO kobo_reading_state (user_id, book_id) VALUES (1, 9);",
+        )
+        .unwrap();
+        assert_eq!(
+            kobo_sync_status(&conn, 9, Some(1), Compatibility::NextGen).unwrap(),
+            "Account reading state recorded, no sync entry"
+        );
+        assert_eq!(
+            kobo_sync_status(&conn, 9, Some(2), Compatibility::NextGen).unwrap(),
+            "Account sync entry recorded, no reading state"
+        );
+        assert_eq!(
+            kobo_sync_status(&conn, 9, Some(1), Compatibility::Legacy).unwrap(),
+            "✅ Full sync setup"
+        );
+    }
+
+    #[test]
+    fn nextgen_clean_shelves_removes_only_empty_shelf_exposures_and_archives_once() {
+        let mut conn = appdb_fixture(true);
+        conn.execute_batch(
+            "CREATE TABLE opds_shelf_exposure (
+                user_id INTEGER REFERENCES user(id), shelf_id INTEGER REFERENCES shelf(id)
+             );
+             CREATE TABLE shelf_archive (
+                id INTEGER PRIMARY KEY, uuid TEXT, user_id INTEGER REFERENCES user(id),
+                last_modified TEXT
+             );
+             INSERT INTO shelf (id, uuid, name, is_public, user_id, kobo_sync)
+                VALUES (1, 'empty-uuid', 'Empty', 0, 1, 1),
+                       (2, 'kept-uuid', 'Kept', 0, 1, 1);
+             INSERT INTO opds_shelf_exposure VALUES (1, 1), (1, 2);
+             INSERT INTO book_shelf_link (book_id, shelf, \"order\") VALUES (9, 1, 1), (10, 2, 1);",
+        )
+        .unwrap();
+        let calibre = Connection::open_in_memory().unwrap();
+        calibre
+            .execute_batch(
+                "CREATE TABLE books (id INTEGER PRIMARY KEY); INSERT INTO books VALUES (10);",
+            )
+            .unwrap();
+
+        clean_empty_shelves(&mut conn, &calibre, Compatibility::NextGen).unwrap();
+        clean_empty_shelves(&mut conn, &calibre, Compatibility::NextGen).unwrap();
+
+        let remaining_shelf: i64 = conn
+            .query_row("SELECT id FROM shelf", [], |row| row.get(0))
+            .unwrap();
+        let exposure_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM opds_shelf_exposure WHERE shelf_id = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let archives: Vec<(String, i64)> = conn
+            .prepare("SELECT uuid, user_id FROM shelf_archive")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(remaining_shelf, 2);
+        assert_eq!(exposure_count, 1);
+        assert_eq!(archives, [("empty-uuid".to_owned(), 1)]);
     }
 
     #[test]
@@ -974,8 +1170,15 @@ mod tests {
 
         for book_id in 225..=349 {
             assert!(
-                add_book_to_shelf_core(&mut conn, book_id, "KoboMelissa", Some("reader"), true,)
-                    .unwrap()
+                add_book_to_shelf_core(
+                    &mut conn,
+                    book_id,
+                    "KoboMelissa",
+                    Some("reader"),
+                    true,
+                    Compatibility::Legacy,
+                )
+                .unwrap()
             );
         }
 

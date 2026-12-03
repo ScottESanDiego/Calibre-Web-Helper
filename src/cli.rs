@@ -13,6 +13,10 @@ pub struct Cli {
     #[clap(long, global = true)]
     pub appdb_file: Option<PathBuf>,
 
+    /// Use stock Calibre-Web compatibility (default: Calibre-Web-NextGen).
+    #[arg(long, global = true)]
+    pub legacy: bool,
+
     /// Path to the EPUB file to add.
     #[clap(long, value_parser, global = true)]
     pub epub_file: Option<PathBuf>,
@@ -118,6 +122,21 @@ mod tests {
 
     fn parses(arguments: &[&str]) -> bool {
         Cli::try_parse_from(arguments).is_ok()
+    }
+
+    #[test]
+    fn legacy_flag_is_opt_in_and_global() {
+        assert!(
+            !Cli::try_parse_from(["helper", "list-shelves"])
+                .unwrap()
+                .legacy
+        );
+        for arguments in [
+            ["helper", "--legacy", "list-shelves"],
+            ["helper", "list-shelves", "--legacy"],
+        ] {
+            assert!(Cli::try_parse_from(arguments).unwrap().legacy);
+        }
     }
 
     #[test]
