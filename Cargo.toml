@@ -3,7 +3,7 @@ name = "calibre-web-helper"
 version = "0.3.0"
 authors = ["ScottESanDiego"]
 edition = "2024"
-rust-version = "1.98.1"
+rust-version = "1.100.0"
 description = "A helper tool for managing Calibre and Calibre-Web libraries"
 license = "BSD-2-Clause"
 repository = "https://github.com/ScottESanDiego/Calibre-Web-Helper"
@@ -13,16 +13,16 @@ keywords = ["calibre", "ebook", "epub", "library", "metadata"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-rusqlite = { version = "=0.40.2", default-features = false, features = ["backup", "bundled", "chrono", "functions"] }
-rbook = { version = "=0.7.10", default-features = false }
-clap = { version = "=4.6.6", features = ["derive"] }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["backup", "bundled", "chrono", "functions"] }
+rbook = { version = "=0.7.13", default-features = false }
+clap = { version = "=4.6.10", features = ["derive"] }
 chrono = "=0.4.45"
-uuid = { version = "=1.26.0", default-features = false, features = ["v4"] }
-anyhow = "=1.0.104"
-walkdir = "=2.5.0"
+uuid = { version = "=1.29.3", default-features = false, features = ["v4"] }
+anyhow = "=1.0.105"
+walkdir = "=2.5.1"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
-sha2 = "=0.11.0"
-regex = "=1.13.1"
+sha2 = "=0.11.3"
+regex = "=1.13.2"
 
 [dev-dependencies]
-zip = { version = "=8.6.0", default-features = false }
+zip = { version = "=9.9.0", default-features = false }

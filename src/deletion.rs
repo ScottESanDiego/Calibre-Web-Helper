@@ -436,7 +436,7 @@ mod tests {
             let (library, mut metadata) = Library::fixture();
             let path = library.0.join("app.db");
             appdb_fixture()
-                .backup(rusqlite::MAIN_DB, &path, None)
+                .backup(rusqlite::MAIN_DB, &path, rusqlite::backup::NO_PROGRESS)
                 .unwrap();
             let mut appdb = Connection::open(&path).unwrap();
             appdb.pragma_update(None, "journal_mode", "DELETE").unwrap();

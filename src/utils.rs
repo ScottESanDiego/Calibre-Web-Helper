@@ -414,7 +414,11 @@ pub(crate) fn backup_database(db_path: &Path, operation_name: &str) -> Result<Pa
     options
         .open(&backup_path)
         .with_context(|| format!("Failed to reserve backup file {backup_path:?}"))?;
-    if let Err(error) = source.backup(rusqlite::MAIN_DB, &backup_path, None) {
+    if let Err(error) = source.backup(
+        rusqlite::MAIN_DB,
+        &backup_path,
+        rusqlite::backup::NO_PROGRESS,
+    ) {
         let _ = fs::remove_file(&backup_path);
         return Err(error)
             .with_context(|| format!("Failed to create backup of {db_path:?} to {backup_path:?}"));
